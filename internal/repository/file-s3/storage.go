@@ -11,20 +11,21 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/s3"
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
+// The SDK default is 8MiB, the documented default of the config is 5MiB
+const defaultPartSize = 5 * 1024 * 1024
+
 type Storage struct {
-	tmp        string
-	bucket     string
-	session    *session.Session
-	uploader   *s3manager.Uploader
-	downloader *s3manager.Downloader
-	lister     *s3.S3
+	tmp      string
+	bucket   string
+	client   *s3.Client
+	uploader *transfermanager.Client
 }
 
 type StorageConfig struct {
@@ -43,38 +44,56 @@ type UploadConfig struct {
 }
 
 func NewStorage(c StorageConfig) (*Storage, error) {
-	config := aws.NewConfig().
-		WithEndpoint(c.Endpoint).
-		WithCredentials(credentials.NewStaticCredentials(c.AccessKey, c.AccessSecret, "")).
-		WithRegion(c.Region)
-
-	sess, err := session.NewSession(config)
+	cfg, err := config.LoadDefaultConfig(
+		context.Background(),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(c.AccessKey, c.AccessSecret, "")),
+		config.WithRegion(c.Region),
+		// S3 compatible storages may not support checksums, which the SDK adds by default
+		config.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
+		config.WithResponseChecksumValidation(aws.ResponseChecksumValidationWhenRequired),
+	)
 	if err != nil {
-		return nil, fmt.Errorf("create session: %w", err)
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		if c.Endpoint == "" {
+			return
+		}
+		endpoint := c.Endpoint
+		if !strings.Contains(endpoint, "://") {
+			endpoint = "https://" + endpoint
+		}
+		o.BaseEndpoint = aws.String(endpoint)
+	})
+
+	partSize := int64(c.Upload.PartSize)
+	if partSize == 0 {
+		partSize = defaultPartSize
 	}
 
 	return &Storage{
-		tmp:     c.TempDir,
-		bucket:  c.Bucket,
-		session: sess,
-		uploader: s3manager.NewUploader(sess, func(u *s3manager.Uploader) {
-			u.PartSize = int64(c.Upload.PartSize)
-			u.Concurrency = c.Upload.Concurrency
+		tmp:    c.TempDir,
+		bucket: c.Bucket,
+		client: client,
+		uploader: transfermanager.New(client, func(o *transfermanager.Options) {
+			o.PartSizeBytes = partSize
+			o.MultipartUploadThreshold = partSize
+			o.Concurrency = c.Upload.Concurrency
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		}),
-		downloader: s3manager.NewDownloader(sess),
-		lister:     s3.New(sess),
 	}, nil
 }
 
 func (s *Storage) Blocks(ctx context.Context) ([]string, error) {
-	var continuationToken *string
+	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
+		Bucket:    &s.bucket,
+		Delimiter: aws.String("/"),
+	})
+
 	var blocks []string
-	for {
-		objects, err := s.lister.ListObjectsV2(&s3.ListObjectsV2Input{
-			Bucket:            &s.bucket,
-			Delimiter:         aws.String("/"),
-			ContinuationToken: continuationToken,
-		})
+	for paginator.HasMorePages() {
+		objects, err := paginator.NextPage(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("list objects: %w", err)
 		}
@@ -86,12 +105,6 @@ func (s *Storage) Blocks(ctx context.Context) ([]string, error) {
 			block := strings.TrimSuffix(*cp.Prefix, "/")
 			blocks = append(blocks, block)
 		}
-
-		if objects.NextContinuationToken == nil {
-			break
-		}
-
-		continuationToken = objects.NextContinuationToken
 	}
 
 	return blocks, nil
@@ -119,27 +132,27 @@ func (s *Storage) ReadRange(ctx context.Context, block, name string, offset, siz
 		return r, nil
 	}
 
-	r, w := io.Pipe()
-	go func() {
-		var r *string
-		if size != 0 {
-			v := "bytes=" + strconv.Itoa(offset) + "-" + strconv.Itoa(offset+size)
-			r = &v
-		}
+	var byteRange *string
+	switch {
+	case size == 0:
+		return io.NopCloser(strings.NewReader("")), nil
+	case size > 0:
+		// The end of the range is inclusive
+		byteRange = aws.String("bytes=" + strconv.Itoa(offset) + "-" + strconv.Itoa(offset+size-1))
+	case offset > 0:
+		byteRange = aws.String("bytes=" + strconv.Itoa(offset) + "-")
+	}
 
-		_, err := s.downloader.DownloadWithContext(ctx, newWriteAt(w), &s3.GetObjectInput{
-			Bucket: &s.bucket,
-			Key:    aws.String(path.Join(block, name)),
-			Range:  r,
-		})
-		if err != nil {
-			err = fmt.Errorf("downloader: %w", err)
-		}
+	object, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: &s.bucket,
+		Key:    aws.String(path.Join(block, name)),
+		Range:  byteRange,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("get object: %w", err)
+	}
 
-		w.CloseWithError(err)
-	}()
-
-	return r, nil
+	return object.Body, nil
 }
 
 func (s *Storage) Write(ctx context.Context, block, name string) (io.WriteCloser, error) {
@@ -158,7 +171,7 @@ func (s *Storage) Write(ctx context.Context, block, name string) (io.WriteCloser
 	go func() {
 		defer wg.Done()
 
-		_, err := s.uploader.UploadWithContext(ctx, &s3manager.UploadInput{
+		_, err := s.uploader.UploadObject(ctx, &transfermanager.UploadObjectInput{
 			Body:   pr,
 			Bucket: &s.bucket,
 			Key:    aws.String(path.Join(block, name)),

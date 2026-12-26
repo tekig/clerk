@@ -21,7 +21,7 @@ Storage:
       #
       # Determines how large each chunk of a file will be when performing multipart uploads.
       #
-      # See more: https://pkg.go.dev/github.com/aws/aws-sdk-go/service/s3/s3manager#Uploader
+      # See more: https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager#Options
       # Allow unit: MiB
       # Default: 5MiB
       PartSize: 5MiB
@@ -29,7 +29,7 @@ Storage:
       #
       # Increasing this value can speed up uploads by sending multiple parts in parallel.
       #
-      # See more: https://pkg.go.dev/github.com/aws/aws-sdk-go/service/s3/s3manager#Uploader
+      # See more: https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager#Options
       # Default: 5
       Concurrency: 5
 

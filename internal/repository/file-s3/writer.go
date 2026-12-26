@@ -5,20 +5,6 @@ import (
 	"io"
 )
 
-type writeAt struct {
-	w io.Writer
-}
-
-func newWriteAt(w io.Writer) *writeAt {
-	return &writeAt{
-		w: w,
-	}
-}
-
-func (w *writeAt) WriteAt(b []byte, _ int64) (n int, err error) {
-	return w.w.Write(b)
-}
-
 type multiWriter struct {
 	w      io.Writer
 	closes []func() error
