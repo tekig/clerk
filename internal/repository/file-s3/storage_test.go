@@ -4,16 +4,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/tekig/clerk/internal/block2"
+	"github.com/tekig/clerk/internal/pb"
+	"github.com/tekig/clerk/internal/uuid"
 )
 
 // fakeS3 implements the part of the S3 API used by Storage, path style, bucket `bucket`.
@@ -22,6 +29,7 @@ type fakeS3 struct {
 	objects  map[string][]byte
 	parts    map[int][]byte
 	requests []*http.Request
+	fail     string // reject requests for objects with this name
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -35,6 +43,8 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/bucket"), "/")
 
 	switch {
+	case f.fail != "" && strings.HasSuffix(r.URL.Path, "/"+f.fail):
+		w.WriteHeader(http.StatusForbidden)
 	case r.Method == http.MethodGet && q.Get("list-type") == "2":
 		var prefixes []string
 		for k := range f.objects {
@@ -234,5 +244,52 @@ func TestStorage_Blocks(t *testing.T) {
 	}
 	if want := []string{"a", "b", "c"}; !slices.Equal(got, want) {
 		t.Errorf("blocks = %v, want %v", got, want)
+	}
+}
+
+// A failed upload is returned by Close and must not leave files on the disk.
+func TestStorage_BlockUploadFailed(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		fail   string
+		events int // 1MiB each
+	}{
+		{"data", "data", 1},
+		{"data during write", "data", 20},
+		{"index", "index", 1},
+		{"bloom", "bloom", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, fake := newStorage(t)
+			fake.fail = tt.fail
+
+			b, err := block2.NewBlock(s, "block")
+			if err != nil {
+				t.Fatalf("new block: %v", err)
+			}
+
+			// Random value, so it is not compressed
+			random := make([]byte, 512*1024)
+			rand.Read(random)
+			value := &pb.Attribute_AsString{AsString: hex.EncodeToString(random)}
+			for range tt.events {
+				id := uuid.New()
+				// Fails after the upload has failed
+				_ = b.Write(&pb.Event{Id: id[:], Attributes: []*pb.Attribute{{Value: value}}})
+			}
+
+			if err := b.Close(); err == nil {
+				t.Errorf("close: expected upload error")
+			}
+
+			left, err := os.ReadDir(s.tmp)
+			if err != nil {
+				t.Fatalf("read dir: %v", err)
+			}
+			if len(left) != 0 {
+				files, _ := os.ReadDir(s.tmp + "/block")
+				t.Errorf("files are left on the disk: %v", files)
+			}
+		})
 	}
 }

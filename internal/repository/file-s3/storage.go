@@ -168,6 +168,7 @@ func (s *Storage) Write(ctx context.Context, block, name string) (io.WriteCloser
 	pr, pw := io.Pipe()
 	wg := sync.WaitGroup{}
 	wg.Add(1)
+	var uploadErr error
 	go func() {
 		defer wg.Done()
 
@@ -179,6 +180,7 @@ func (s *Storage) Write(ctx context.Context, block, name string) (io.WriteCloser
 		if err != nil {
 			err = fmt.Errorf("upload: %w", err)
 		}
+		uploadErr = err
 		pr.CloseWithError(err)
 	}()
 
@@ -200,7 +202,7 @@ func (s *Storage) Write(ctx context.Context, block, name string) (io.WriteCloser
 		w: pw,
 		after: func() error {
 			wg.Wait()
-			return nil
+			return uploadErr
 		},
 	}), nil
 }

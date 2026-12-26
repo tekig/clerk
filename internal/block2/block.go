@@ -242,24 +242,35 @@ func (b *Block) Close() error {
 
 	b.maxBufDuration.Close()
 
+	// Closing a file removes its local copy, so both files are closed even
+	// after an error, otherwise they would fill up the disk
+	err := b.flush()
+	if closeErr := b.blockWriter.Origin().Origin().Origin().Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("file close: %w", closeErr))
+	}
+
+	// A block without data must not get into the search
+	if err == nil {
+		if bloomErr := b.createBloom(context.Background()); bloomErr != nil {
+			err = fmt.Errorf("create bloom: %w", bloomErr)
+		}
+	}
+
+	if closeErr := b.indexWriter.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("index close: %w", closeErr))
+	}
+
+	return err
+}
+
+// flush writes the buffered data to the file.
+func (b *Block) flush() error {
 	if err := b.nextChuck(); err != nil {
 		return fmt.Errorf("next chuck: %w", err)
 	}
 
 	if err := b.blockWriter.Origin().Close(); err != nil {
 		return fmt.Errorf("snappy close: %w", err)
-	}
-
-	if err := b.blockWriter.Origin().Origin().Origin().Close(); err != nil {
-		return fmt.Errorf("file close: %w", err)
-	}
-
-	if err := b.createBloom(context.Background()); err != nil {
-		return fmt.Errorf("create bloom: %w", err)
-	}
-
-	if err := b.indexWriter.Close(); err != nil {
-		return fmt.Errorf("index close: %w", err)
 	}
 
 	return nil
@@ -295,8 +306,6 @@ func (b *Block) createBloom(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create bloom: %w", err)
 	}
-	defer bloom.Close()
-
 	if err := Encode(&pb.Filters{
 		Bloom: buf.Bytes(),
 		TimeMillis: &pb.Filters_TimeMillis{
@@ -304,7 +313,11 @@ func (b *Block) createBloom(ctx context.Context) error {
 			End:   b.end.UnixMilli(),
 		},
 	}, bloom); err != nil {
-		return fmt.Errorf("write bloom: %w", err)
+		return fmt.Errorf("write bloom: %w", errors.Join(err, bloom.Close()))
+	}
+
+	if err := bloom.Close(); err != nil {
+		return fmt.Errorf("close bloom: %w", err)
 	}
 
 	return nil
