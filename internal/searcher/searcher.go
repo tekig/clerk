@@ -218,7 +218,10 @@ func (s *Searcher) search(ctx context.Context, id uuid.UUID) (*pb.Event, error) 
 		return event, nil
 	}
 
-	block, mark := s.searchIndexes(ctx, id)
+	block, mark, err := s.searchIndexes(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("search indexes: %w", err)
+	}
 	if block == nil {
 		return nil, entity.ErrNotFound
 	}
@@ -333,7 +336,7 @@ func (s *Searcher) searchRecorder(ctx context.Context, target uuid.UUID) *pb.Eve
 	return nil
 }
 
-func (s *Searcher) searchIndexes(ctx context.Context, target uuid.UUID) (*string, *pb.Index_Chunk_Mark) {
+func (s *Searcher) searchIndexes(ctx context.Context, target uuid.UUID) (*string, *pb.Index_Chunk_Mark, error) {
 	var attrs []slog.Attr
 	defer func() {
 		logger.WithAttrs(ctx, slog.Any("indexes", slog.GroupValue(attrs...)))
@@ -341,6 +344,7 @@ func (s *Searcher) searchIndexes(ctx context.Context, target uuid.UUID) (*string
 
 	var mark *pb.Index_Chunk_Mark
 	var block *string
+	var errs []error
 	for _, blockName := range s.searchFilters(ctx, target) {
 		var attrGroup []any
 		t1 := time.Now()
@@ -348,6 +352,10 @@ func (s *Searcher) searchIndexes(ctx context.Context, target uuid.UUID) (*string
 		markIndex, err := s.searchIndex(ctx, blockName, target)
 		if err != nil {
 			attrGroup = append(attrGroup, slog.String("error", fmt.Errorf("search: %w", err).Error()))
+			// ErrNotFound is a bloom filter false positive, anything else is a failure
+			if !errors.Is(err, entity.ErrNotFound) {
+				errs = append(errs, fmt.Errorf("block `%s`: %w", blockName, err))
+			}
 		}
 
 		attrGroup = append(attrGroup,
@@ -370,7 +378,12 @@ func (s *Searcher) searchIndexes(ctx context.Context, target uuid.UUID) (*string
 		break
 	}
 
-	return block, mark
+	// A broken block does not matter if the event is found in another one
+	if block == nil {
+		return nil, nil, errors.Join(errs...)
+	}
+
+	return block, mark, nil
 }
 
 func (s *Searcher) searchIndex(ctx context.Context, blockName string, target uuid.UUID) (*pb.Index_Chunk_Mark, error) {

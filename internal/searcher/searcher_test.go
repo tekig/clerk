@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -95,6 +96,35 @@ func TestSearcher_SearchBlocks(t *testing.T) {
 
 	if _, err := searcher.Search(ctx, uuid.New()); !errors.Is(err, entity.ErrNotFound) {
 		t.Errorf("search unknown id: err = %v, want %v", err, entity.ErrNotFound)
+	}
+}
+
+// brokenIndex fails to read indexes, like an unavailable storage.
+type brokenIndex struct {
+	repository.Storage
+}
+
+func (s brokenIndex) Read(ctx context.Context, block, name string) (io.ReadCloser, error) {
+	if name == entity.NameIndex {
+		return nil, errors.New("unavailable")
+	}
+
+	return s.Storage.Read(ctx, block, name)
+}
+
+func TestSearcher_IndexUnavailable(t *testing.T) {
+	ctx := context.Background()
+	storage := mem.NewStorage()
+	searcher := newSearcher(t, brokenIndex{storage}, mem.NewCache())
+
+	event := writeBlock(t, storage, "block", 10)[0]
+	if err := searcher.AppendBlock(ctx, "block"); err != nil {
+		t.Fatalf("append block: %v", err)
+	}
+
+	_, err := searcher.Search(ctx, uuid.UUID(event.Id))
+	if err == nil || errors.Is(err, entity.ErrNotFound) {
+		t.Errorf("search: err = %v, want storage error", err)
 	}
 }
 

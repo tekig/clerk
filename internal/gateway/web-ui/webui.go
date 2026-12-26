@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
+	"net/http"
 	"strings"
 
 	"github.com/alecthomas/chroma/v2"
@@ -22,6 +25,7 @@ import (
 	"github.com/tekig/clerk/internal/uuid"
 	"github.com/tekig/clerk/internal/x/xstring"
 	"github.com/tidwall/pretty"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 type WebUI struct {
@@ -36,6 +40,17 @@ type WebUI struct {
 type SearcherConfig struct {
 	Searcher *searcher.Searcher
 	Address  string
+}
+
+const (
+	formatHTML  = "html"
+	formatPJSON = "pjson"
+)
+
+var errBadRequest = errors.New("bad request")
+
+type jsonError struct {
+	Error string `json:"error"`
 }
 
 //go:embed static/*
@@ -86,26 +101,34 @@ func (g *WebUI) Index(c echo.Context) error {
 }
 
 func (g *WebUI) Search(c echo.Context) error {
+	format := c.QueryParam("format")
+	switch format {
+	case "", formatHTML, formatPJSON:
+	default:
+		return g.renderError(c, formatHTML, fmt.Errorf("%w: unknown format `%s`", errBadRequest, format))
+	}
+
 	event, err := g.search(c)
 	if err != nil {
-		if err := g.template.ExecuteTemplate(c.Response(), "error", err.Error()); err != nil {
-			return fmt.Errorf("template error: %w", err)
+		return g.renderError(c, format, err)
+	}
+
+	if format == formatPJSON {
+		data, err := protojson.MarshalOptions{Multiline: true}.Marshal(event)
+		if err != nil {
+			return g.renderError(c, format, fmt.Errorf("marshal event: %w", err))
 		}
 
-		return nil
+		return c.JSONBlob(http.StatusOK, data)
 	}
 
-	if err := g.template.ExecuteTemplate(c.Response(), "event", event); err != nil {
-		return fmt.Errorf("template event: %w", err)
-	}
-
-	return nil
+	return g.renderHTML(c, http.StatusOK, "event", event)
 }
 
 func (g *WebUI) search(c echo.Context) (*pb.Event, error) {
 	id, err := uuid.FromString(c.Param("id"))
 	if err != nil {
-		return nil, fmt.Errorf("id from string: %w", err)
+		return nil, fmt.Errorf("%w: id from string: %w", errBadRequest, err)
 	}
 
 	event, err := g.searcher.Search(c.Request().Context(), id)
@@ -114,6 +137,38 @@ func (g *WebUI) search(c echo.Context) (*pb.Event, error) {
 	}
 
 	return event, nil
+}
+
+func (g *WebUI) renderError(c echo.Context, format string, err error) error {
+	var code int
+	var message string
+	switch {
+	case errors.Is(err, errBadRequest):
+		code, message = http.StatusBadRequest, err.Error()
+	case errors.Is(err, entity.ErrNotFound):
+		code, message = http.StatusNotFound, "event not found"
+	default:
+		// Details are only for the log
+		code, message = http.StatusInternalServerError, "internal server error"
+	}
+
+	logger.WithAttrs(c.Request().Context(), slog.String("error", err.Error()))
+
+	if format == formatPJSON {
+		return c.JSON(code, jsonError{Error: message})
+	}
+
+	return g.renderHTML(c, code, "error", message)
+}
+
+func (g *WebUI) renderHTML(c echo.Context, code int, name string, data any) error {
+	// Render to buffer, so a template error does not leave a partial response
+	buf := bytes.NewBuffer(nil)
+	if err := g.template.ExecuteTemplate(buf, name, data); err != nil {
+		return fmt.Errorf("template %s: %w", name, err)
+	}
+
+	return c.HTMLBlob(code, buf.Bytes())
 }
 
 func (g *WebUI) Run() error {
