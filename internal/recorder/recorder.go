@@ -2,6 +2,7 @@ package recorder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -94,41 +95,64 @@ func (r *Recorder) Write(ctx context.Context, events []*pb.Event) error {
 
 	for _, event := range events {
 		if r.block.WritedSize() >= r.maxBlockSize {
-			r.exportes.Add(1)
-			go func(b *block2.Block) {
-				defer r.exportes.Done()
-
-				ctx, l := logger.NewLogger(context.Background())
-
-				n := time.Now()
-				err := r.export(ctx, b)
-
-				attrs := []slog.Attr{
-					slog.String("duration", time.Since(n).String()),
-					slog.String("cause", "max block size"),
-				}
-
-				level := slog.LevelInfo
-				if err != nil {
-					level = slog.LevelError
-					attrs = append(attrs, slog.String("error", err.Error()))
-				}
-
-				l.Log(level, "export block", attrs...)
-			}(r.block)
-
-			b, err := r.newBlock()
-			if err != nil {
-				return fmt.Errorf("recreate block: %w", err)
+			if err := r.rotate("max block size"); err != nil {
+				return err
 			}
-
-			r.block = b
 		}
 
-		if err := r.block.Write(event); err != nil {
+		err := r.block.Write(event)
+		// A block does not accept events after a failed write, so it is closed
+		// and the event goes to a new one
+		if errors.Is(err, block2.ErrWrite) {
+			if err := r.rotate("write error"); err != nil {
+				return err
+			}
+
+			err = r.block.Write(event)
+		}
+		if err != nil {
 			return fmt.Errorf("write block: %w", err)
 		}
 	}
+
+	return nil
+}
+
+// rotate exports the current block in background and starts a new one.
+// The caller must hold r.mu.
+func (r *Recorder) rotate(cause string) error {
+	r.exportes.Add(1)
+	go func(b *block2.Block) {
+		defer r.exportes.Done()
+
+		ctx, l := logger.NewLogger(context.Background())
+
+		n := time.Now()
+		err := r.export(ctx, b)
+
+		attrs := []slog.Attr{
+			slog.String("duration", time.Since(n).String()),
+			slog.String("cause", cause),
+		}
+
+		level := slog.LevelInfo
+		if err != nil {
+			level = slog.LevelError
+			attrs = append(attrs, slog.String("error", err.Error()))
+		}
+
+		l.Log(level, "export block", attrs...)
+	}(r.block)
+
+	// The exported block must not stay, even if a new one can not be created
+	r.block = nil
+
+	b, err := r.newBlock()
+	if err != nil {
+		return fmt.Errorf("recreate block: %w", err)
+	}
+
+	r.block = b
 
 	return nil
 }

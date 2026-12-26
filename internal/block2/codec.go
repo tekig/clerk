@@ -2,6 +2,7 @@ package block2
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -9,6 +10,9 @@ import (
 	"github.com/tekig/clerk/internal/x/xbytes"
 	"google.golang.org/protobuf/proto"
 )
+
+// ErrWrite means that writing has failed, unlike an error of the written message.
+var ErrWrite = errors.New("write")
 
 var poolBuf = sync.Pool{
 	New: func() any {
@@ -30,11 +34,11 @@ func Encode(m proto.Message, w io.Writer) error {
 	size := binary.LittleEndian.AppendUint64(nil, uint64(len(b)))
 
 	if _, err := w.Write(size); err != nil {
-		return fmt.Errorf("write size: %w", err)
+		return fmt.Errorf("%w size: %w", ErrWrite, err)
 	}
 
 	if _, err := w.Write(b); err != nil {
-		return fmt.Errorf("write data: %w", err)
+		return fmt.Errorf("%w data: %w", ErrWrite, err)
 	}
 
 	return nil

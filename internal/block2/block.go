@@ -327,7 +327,7 @@ func (b *Block) nextChuck() error {
 	b.prevSize = b.blockWriter.Size()
 
 	if err := b.blockWriter.Origin().Flush(); err != nil {
-		return fmt.Errorf("flush block: %w", err)
+		return fmt.Errorf("%w: flush block: %w", ErrWrite, err)
 	}
 
 	b.blockWriter.Origin().Mark()

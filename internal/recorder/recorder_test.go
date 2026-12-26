@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -221,5 +222,102 @@ func TestRecorder_ShutdownEmpty(t *testing.T) {
 
 	if err := r.Shutdown(); err != nil {
 		t.Fatalf("shutdown: %v", err)
+	}
+}
+
+// brokenStorage fails writes of the first data file, like a failed upload.
+type brokenStorage struct {
+	*mem.Storage
+	broken bool
+}
+
+func (s *brokenStorage) Write(ctx context.Context, block, name string) (io.WriteCloser, error) {
+	w, err := s.Storage.Write(ctx, block, name)
+	if name == entity.NameData && !s.broken {
+		s.broken = true
+		return brokenWriter{w}, err
+	}
+
+	return w, err
+}
+
+type brokenWriter struct{ io.WriteCloser }
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errors.New("upload failed") }
+
+func TestRecorder_WriteFailed(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		valueSize int
+	}{
+		// Small events fail on a chunk flush, large ones on their own write
+		{"chunk flush", 10},
+		{"event write", 128 * 1024},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			storage := &brokenStorage{Storage: mem.NewStorage()}
+			searcher := mock.NewMockSearcher(gomock.NewController(t))
+			var appended appendedBlocks
+			appended.expect(searcher)
+
+			r, err := NewRecorder(storage, searcher, MaxChunkSize(256))
+			if err != nil {
+				t.Fatalf("new recorder: %v", err)
+			}
+
+			events := newEvents(20)
+			for _, event := range events {
+				event.Attributes[0].Value = &pb.Attribute_AsString{AsString: strings.Repeat("v", tt.valueSize)}
+			}
+			if err := r.Write(context.Background(), events); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if err := r.Shutdown(); err != nil {
+				t.Fatalf("shutdown: %v", err)
+			}
+
+			// Only the new block is exported
+			blocks := appended.get()
+			if len(blocks) != 1 {
+				t.Fatalf("exported blocks = %v, want 1", blocks)
+			}
+			ids := indexedIds(t, storage.Storage, blocks[0])
+			if len(ids) == 0 || uuid.UUID(ids[len(ids)-1]) != uuid.UUID(events[len(events)-1].Id) {
+				t.Errorf("new block has %d events, want the last ones", len(ids))
+			}
+		})
+	}
+}
+
+func TestRecorder_WriteInvalidEvent(t *testing.T) {
+	ctx := context.Background()
+	searcher := mock.NewMockSearcher(gomock.NewController(t))
+	var appended appendedBlocks
+	appended.expect(searcher)
+
+	r, err := NewRecorder(mem.NewStorage(), searcher)
+	if err != nil {
+		t.Fatalf("new recorder: %v", err)
+	}
+
+	invalid := newEvents(1)
+	invalid[0].Attributes[0].Key = "\xff" // not UTF-8
+
+	if err := r.Write(ctx, newEvents(1)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := r.Write(ctx, invalid); err == nil {
+		t.Errorf("write invalid event: expected error")
+	}
+	if err := r.Write(ctx, newEvents(1)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := r.Shutdown(); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+
+	// The block is not replaced because of a bad event
+	if blocks := appended.get(); len(blocks) != 1 {
+		t.Errorf("exported blocks = %v, want 1", blocks)
 	}
 }
